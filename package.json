@@ -1,0 +1,9 @@
+{
+  "name": "sunny-serve-match-server",
+  "version": "1.0.0",
+  "description": "Realtime match server for Sunny Serve — Garden Tennis Club",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}
