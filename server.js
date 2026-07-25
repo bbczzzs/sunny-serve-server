@@ -1,7 +1,16 @@
 /* ============================================================
-   SUNNY SERVE — realtime match server (WebSocket relay)
+   SUNNY SERVE — realtime match server (WebSocket relay)  v2
    Rooms with 4-letter codes + quick-match queue.
-   Relays tiny game messages between the two players of a match.
+
+   PERF NOTES:
+   - gameplay packets are forwarded as the ORIGINAL bytes: no
+     JSON.parse / JSON.stringify round-trip. the client already sends
+     exactly the envelope its partner expects, so rebuilding it was
+     pure waste on the hottest path in the system.
+   - Nagle's algorithm disabled explicitly. it batches small writes for
+     up to ~40ms, which is ruinous for 30Hz position updates.
+   - permessage-deflate stays off: compressing a ~60 byte payload costs
+     more CPU than it saves and adds latency.
    ============================================================ */
 const http = require('http');
 const { WebSocketServer } = require('ws');
@@ -10,10 +19,22 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
   res.end('Sunny Serve match server: OK');
 });
-const wss = new WebSocketServer({ server });
+
+// noDelay defaults true on modern Node, but it matters far too much here to leave implicit
+server.on('connection', (socket) => { try { socket.setNoDelay(true); } catch (e) {} });
+
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
 const rooms = new Map();   // code -> waiting host ws
 let quickQueue = null;     // one waiting quick-match player
+
+// hot path: every gameplay packet begins with exactly this prefix
+const RELAY_PREFIX = Buffer.from('{"t":"relay"');
+function isRelay(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < RELAY_PREFIX.length) return false;
+  for (let i = 0; i < RELAY_PREFIX.length; i++) if (buf[i] !== RELAY_PREFIX[i]) return false;
+  return true;
+}
 
 const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 function genCode() {
@@ -40,6 +61,16 @@ wss.on('connection', (ws) => {
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
+    // ---- FAST PATH: forward untouched bytes -------------------------
+    // { binary:false } keeps it a TEXT frame. without it the browser
+    // receives a Blob instead of a string and every gameplay message
+    // silently fails to parse.
+    if (isRelay(raw)) {
+      const p = ws.partner;
+      if (p && p.readyState === 1) { try { p.send(raw, { binary: false }); } catch (e) {} }
+      return;
+    }
+    // ---- CONTROL PATH: rare (create / join / quick / cancel) --------
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
 
     if (m.t === 'create') {
@@ -69,6 +100,7 @@ wss.on('connection', (ws) => {
       }
     }
     else if (m.t === 'relay') {
+      // fallback, only reached if the envelope shape ever changes
       send(ws.partner, { t: 'relay', d: m.d });
     }
     else if (m.t === 'cancel') {
